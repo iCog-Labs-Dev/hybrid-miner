@@ -1,6 +1,7 @@
-"""Bounded symbolic reasoning operators for S2 semantic construction."""
+"""Bounded symbolic reasoning operators of the lw-reasoner."""
 
 from hybrid_miner.reasoning.primitives import (
+    Fact,
     alias_normalize,
     cardinality_decrease,
     contradiction_check,
@@ -8,8 +9,11 @@ from hybrid_miner.reasoning.primitives import (
     program_desugar,
     temporal_order,
 )
+from hybrid_miner.reasoning.rules import ReasoningRules
 
 __all__ = [
+    "Fact",
+    "ReasoningRules",
     "alias_normalize",
     "cardinality_decrease",
     "contradiction_check",

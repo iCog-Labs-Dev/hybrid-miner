@@ -1,335 +1,227 @@
+"""Independent, deterministic lw-reasoner operators.
+
+Each operator reads admitted extraction facts and yields derivation records.
+Premises are always extracted atoms, never other derivations, so one pass is
+bounded and every derived assertion links straight back to source evidence.
+"""
+
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
-from hashlib import sha256
-from urllib.parse import unquote
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass
 
-from hybrid_miner.contracts.derivation_record import DerivationRecord
-from hybrid_miner.contracts.semantic_document import SemanticAssertion, SourceSpan
-from hybrid_miner.emission.symbols import atom_id, component, predicate_symbol
+from hybrid_miner.contracts.derivation_record import DerivationRecord, OperatorName
+from hybrid_miner.emission.symbols import (
+    CONTRADICTED_PREFIX,
+    atom_id,
+    fact_head,
+    predicate_symbol,
+)
 from hybrid_miner.ontology import OntologyBundle
+from hybrid_miner.reasoning.rules import ReasoningRules
 
-OPERATOR_VERSION = "v3"
-_NUMBER = re.compile(r"(?:^|[-_:])(\d+)(?:$|[-_:])")
-
-
-def _version_for(predicate: str, bundle: OntologyBundle) -> str:
-    return bundle.predicate_version(predicate)
+OPERATOR_VERSION = "v4"
+_TRAILING_COUNT = re.compile(r"(?:^|[-_:])(\d+)$")
 
 
-def _atom_string(assertion: SemanticAssertion, bundle: OntologyBundle) -> str:
-    """Render an assertion as the stable atom used by its source evidence."""
+@dataclass(frozen=True, slots=True)
+class Fact:
+    """One extracted graph atom; ``predicate`` is canonical, ``source`` is as read."""
 
-    if assertion.predicate == "ProvisionalRelation":
-        assert assertion.provisional_relation_id is not None
-        version = f"{bundle.bundle_id}@{bundle.bundle_version}"
-        operands = [f"rel:{component(assertion.provisional_relation_id)}"]
-    else:
-        version = _version_for(assertion.predicate, bundle)
-        operands = []
-    operands.extend(assertion.arguments)
-    return f"({predicate_symbol(assertion.predicate, version)} {' '.join(operands)})"
-
-
-def _derived_assertion(
-    predicate: str, arguments: tuple[str, ...], argument_types: tuple[str, ...]
-) -> SemanticAssertion:
-    return SemanticAssertion(
-        predicate=predicate,
-        arguments=arguments,
-        argument_types=argument_types,
-        status="extracted-hypothesis",
-        confidence=1.0,
-        source_spans=(SourceSpan(start=0, end=1),),
-    )
+    atom: str
+    source: str
+    predicate: str
+    arguments: tuple[str, ...]
+    argument_types: tuple[str, ...]
+    evidence_ids: tuple[str, ...]
+    polarity: str = "positive"
+    modality: str = "none"
+    hypothetical: bool = False
 
 
-def _make_derivation(
-    *,
-    rule: str,
-    premises: tuple[str, ...],
-    result_atom: str,
-    result_assertion: SemanticAssertion,
-    bundle: OntologyBundle,
-    ops: int,
-) -> DerivationRecord | None:
-    if not bundle.validate_assertion(result_assertion).ok:
-        return None
+Operator = Callable[
+    [Sequence[Fact], OntologyBundle, ReasoningRules], Iterator[DerivationRecord]
+]
+
+
+def _claims(facts: Iterable[Fact], polarity: str = "positive") -> Iterator[Fact]:
+    """Facts the source states outright: no modality and not only hypothetical."""
+
+    for fact in facts:
+        if (
+            fact.polarity == polarity
+            and fact.modality == "none"
+            and not fact.hypothetical
+        ):
+            yield fact
+
+
+def _derive(
+    rule: OperatorName,
+    premises: Iterable[Fact],
+    head: str,
+    arguments: tuple[str, ...],
+) -> DerivationRecord:
+    """Record one result; its cost is the premises read plus the result written."""
+
+    used = tuple(dict.fromkeys(premises))
     return DerivationRecord.create(
-        premises=premises,
-        rule=rule,  # type: ignore[arg-type]
+        premises=tuple(atom_id(fact.atom) for fact in used),
+        rule=rule,
         operator_version=OPERATOR_VERSION,
-        result_atom=result_atom,
-        ops=ops,
+        result_atom=f"({head} {' '.join(arguments)})",
+        source_evidence_ids=tuple(e for fact in used for e in fact.evidence_ids),
+        ops=len(used) + 1,
     )
 
 
-def _prop_id(predicate: str, arguments: tuple[str, ...]) -> str:
-    """Stable proposition identity for an explicitly negated ground fact."""
+def _typed_head(
+    predicate: str, types: tuple[str, ...], bundle: OntologyBundle
+) -> str | None:
+    """Head of a well-typed result, or None when the signature rejects it."""
 
-    # Emission qualifies document-local entities (``ent:...:alice``), while
-    # semantic documents name them as ``alice``. Hash the local component so
-    # an extracted ``Negated(prop:...)`` can refer to the same proposition.
-    logical_arguments = tuple(
-        argument.rsplit(":", 1)[-1] if argument.startswith("ent:") else argument
-        for argument in arguments
-    )
-    payload = f"{predicate}:{':'.join(logical_arguments)}"
-    return "prop:" + sha256(payload.encode("utf-8")).hexdigest()[:16]
-
-
-def _canonical_key(
-    assertion: SemanticAssertion, bundle: OntologyBundle
-) -> tuple[str, tuple[str, ...]]:
-    return bundle.canonical_predicate(assertion.predicate), assertion.arguments
-
-
-def _span_start(assertion: SemanticAssertion) -> int:
-    return min(span.start for span in assertion.source_spans)
-
-
-def _numeric_value(identifier: str) -> int | None:
-    """Read an explicitly encoded count from the local component of an identifier.
-
-    For emitted entity symbols (``ent:corpus:doc:count-40``) only the last
-    path segment is examined, so digits in the corpus or document id cannot
-    shadow the intended value.
-    """
-    local = identifier.rsplit(":", 1)[-1] if ":" in identifier else identifier
-    if local.isdecimal():
-        return int(local)
-    match = _NUMBER.search(local)
-    return int(match.group(1)) if match else None
+    for item in bundle.predicates:
+        if item.name == predicate:
+            if len(types) == len(item.argument_types) and all(
+                kind in allowed
+                for kind, allowed in zip(types, item.argument_types, strict=True)
+            ):
+                return predicate_symbol(predicate, item.ontology_version)
+            return None
+    return None
 
 
 def alias_normalize(
-    assertion: SemanticAssertion, bundle: OntologyBundle, *, ops_budget: int
-) -> DerivationRecord | None:
-    """Derive the canonical predicate for one source alias."""
+    facts: Sequence[Fact], bundle: OntologyBundle, rules: ReasoningRules
+) -> Iterator[DerivationRecord]:
+    """Restate an alias with its canonical predicate, keeping sign and modality."""
 
-    if ops_budget < 2:
-        return None
-    canonical = bundle.canonical_predicate(assertion.predicate)
-    if canonical == assertion.predicate:
-        return None
-    result = assertion.model_copy(update={"predicate": canonical})
-    result_atom = (
-        f"({predicate_symbol(canonical, bundle.predicate_version(canonical))} "
-        f"{' '.join(result.arguments)})"
-    )
-    return _make_derivation(
-        rule="AliasNormalize",
-        premises=(atom_id(_atom_string(assertion, bundle)),),
-        result_atom=result_atom,
-        result_assertion=result,
-        bundle=bundle,
-        ops=2,
-    )
+    for fact in facts:
+        if fact.source != fact.predicate:
+            version = bundle.predicate_version(fact.predicate)
+            head = fact_head(fact.predicate, version, fact.polarity, fact.modality)
+            yield _derive("AliasNormalize", (fact,), head, fact.arguments)
 
 
 def contradiction_check(
-    propositions: Sequence[SemanticAssertion], bundle: OntologyBundle, *, ops_budget: int
-) -> DerivationRecord | None:
-    """Recognize an explicit ``P`` / ``Negated(P)`` contradiction.
+    facts: Sequence[Fact], bundle: OntologyBundle, rules: ReasoningRules
+) -> Iterator[DerivationRecord]:
+    """Mark a proposition that is both asserted and negated after normalization."""
 
-    Repeated assertions are evidence repetition, not a contradiction. The
-    negative input must name the stable proposition ID of a positive ground
-    assertion; the resulting record joins both source facts.
-    """
+    negatives = defaultdict(list)
+    for fact in _claims(facts, "negative"):
+        negatives[fact.predicate, fact.arguments].append(fact)
+    positives = defaultdict(list)
+    for fact in _claims(facts):
+        positives[fact.predicate, fact.arguments].append(fact)
+    for (predicate, arguments), asserted in positives.items():
+        if denied := negatives.get((predicate, arguments)):
+            version = bundle.predicate_version(predicate)
+            head = predicate_symbol(CONTRADICTED_PREFIX + predicate, version)
+            yield _derive("ContradictionCheck", (*asserted, *denied), head, arguments)
 
-    positives: dict[str, SemanticAssertion] = {}
-    negatives: list[SemanticAssertion] = []
-    ops = 0
-    for assertion in propositions:
-        ops += 1
-        if ops > ops_budget:
-            return None
-        canonical, arguments = _canonical_key(assertion, bundle)
-        if canonical == "Negated" and len(arguments) == 1:
-            negatives.append(assertion)
-        elif canonical != "ProvisionalRelation":
-            positives[_prop_id(canonical, arguments)] = assertion
-    for negative in negatives:
-        ops += 1
-        if ops > ops_budget:
-            return None
-        # The negative's argument arrives as an emitted entity symbol
-        raw_arg = negative.arguments[0]
-        normalized_arg = unquote(raw_arg.rsplit(":", 1)[-1]) if raw_arg.startswith("ent:") else raw_arg
-        positive = positives.get(normalized_arg)
-        if positive is None:
-            continue
-        result = negative.model_copy(update={"predicate": "Negated"})
-        result_atom = (
-            f"({predicate_symbol('Negated', _version_for('Negated', bundle))} "
-            f"{negative.arguments[0]})"
-        )
-        return _make_derivation(
-            rule="ContradictionCheck",
-            premises=(
-                atom_id(_atom_string(positive, bundle)),
-                atom_id(_atom_string(negative, bundle)),
-            ),
-            result_atom=result_atom,
-            result_assertion=result,
-            bundle=bundle,
-            ops=ops,
-        )
-    return None
+
+_Typed = tuple[str, str]  # argument symbol and its entity type
+
+# first relation (x, y) joined with second (y, z) gives a relation over (x, z).
+_COMPOSE = {
+    ("before", "before"): "before",
+    ("before", "contains"): "before",
+    ("during", "before"): "before",
+    ("during", "during"): "during",
+}
 
 
 def temporal_order(
-    events: Sequence[SemanticAssertion], bundle: OntologyBundle, *, ops_budget: int
-) -> DerivationRecord | None:
-    """Derive ``Before`` from two source events in explicit text-span order."""
+    facts: Sequence[Fact], bundle: OntologyBundle, rules: ReasoningRules
+) -> Iterator[DerivationRecord]:
+    """Compose explicit order and containment; text order is not evidence of time."""
 
-    if len(events) < 2 or ops_budget < 2 or "Before" not in bundle.signatures():
-        return None
-    ordered = sorted(
-        events, key=lambda item: (_span_start(item), _atom_string(item, bundle))
-    )
-    first, second = ordered[0], ordered[1]
-    if not first.arguments or not second.arguments or first.arguments[0] == second.arguments[0]:
-        return None
-    before_signature = bundle.signatures()["Before"]
-    event_type = first.argument_types[0]
-    if (
-        len(before_signature) != 2
-        or event_type not in before_signature[0]
-        or event_type not in before_signature[1]
-    ):
-        return None
-    result = _derived_assertion(
-        "Before", (first.arguments[0], second.arguments[0]), (event_type, event_type)
-    )
-    result_atom = (
-        f"({predicate_symbol('Before', _version_for('Before', bundle))} "
-        f"{first.arguments[0]} {second.arguments[0]})"
-    )
-    return _make_derivation(
-        rule="TemporalOrder",
-        premises=(
-            atom_id(_atom_string(first, bundle)),
-            atom_id(_atom_string(second, bundle)),
-        ),
-        result_atom=result_atom,
-        result_assertion=result,
-        bundle=bundle,
-        ops=2,
-    )
+    names = {rules.before: "before", rules.during: "during"}
+    edges: list[tuple[str, _Typed, _Typed, Fact]] = []
+    for fact in _claims(facts):
+        if fact.predicate in names and len(fact.arguments) == 2:
+            start, end = zip(fact.arguments, fact.argument_types, strict=True)
+            edges.append((names[fact.predicate], start, end, fact))
+            if fact.predicate == rules.during:
+                edges.append(("contains", end, start, fact))
+    starting_at = defaultdict(list)
+    for edge in edges:
+        starting_at[edge[1]].append(edge)
+    for first, left, middle, fact in edges:
+        for second, _, right, other in starting_at[middle]:
+            relation = _COMPOSE.get((first, second))
+            if relation is None or left == right:
+                continue
+            predicate = rules.before if relation == "before" else rules.during
+            if head := _typed_head(predicate, (left[1], right[1]), bundle):
+                yield _derive("TemporalOrder", (fact, other), head, (left[0], right[0]))
 
 
 def fsm_transition(
-    state_atoms: Sequence[SemanticAssertion],
-    transition_table: dict[str, str],
-    bundle: OntologyBundle,
-    *,
-    ops_budget: int,
-) -> DerivationRecord | None:
-    """Apply one declared transition to a unary, typed current-state fact."""
+    facts: Sequence[Fact], bundle: OntologyBundle, rules: ReasoningRules
+) -> Iterator[DerivationRecord]:
+    """Advance a record's state only when a declared event mentions the record."""
 
-    if ops_budget < 2 or "NextState" not in bundle.signatures():
-        return None
-    for current in state_atoms:
-        # A NextState relation is already a transition, not evidence of the
-        # current state. Re-deriving it was the old self-justifying bug.
-        if len(current.arguments) != 1 or current.argument_types != ("State",):
-            continue
-        raw_arg = current.arguments[0]
-        # Transition table may be keyed by either the full emitted symbol
-        # (``ent:corpus:doc:review``) or just the local state name
-        # (``review``).  Try the full key first, then the local component.
-        local_arg = raw_arg.rsplit(":", 1)[-1] if raw_arg.startswith("ent:") else raw_arg
-        next_state = transition_table.get(raw_arg) or transition_table.get(local_arg)
-        if next_state is None:
-            continue
-        result = _derived_assertion(
-            "NextState", (current.arguments[0], next_state), ("State", "State")
-        )
-        result_atom = (
-            f"({predicate_symbol('NextState', _version_for('NextState', bundle))} "
-            f"{current.arguments[0]} {next_state})"
-        )
-        return _make_derivation(
-            rule="FSMTransition",
-            premises=(atom_id(_atom_string(current, bundle)),),
-            result_atom=result_atom,
-            result_assertion=result,
-            bundle=bundle,
-            ops=2,
-        )
-    return None
+    states = {}
+    events = defaultdict(list)
+    for fact in _claims(facts):
+        events[fact.predicate].append(fact)
+        if len(fact.arguments) == 1:
+            states[fact.predicate, fact.arguments[0]] = fact
+    for rule in rules.transitions:
+        for event in events[rule.event]:
+            for record in dict.fromkeys(event.arguments):
+                state = states.get((rule.state, record))
+                if state is None:
+                    continue
+                if head := _typed_head(rule.next_state, state.argument_types, bundle):
+                    yield _derive("FSMTransition", (state, event), head, (record,))
 
 
 def cardinality_decrease(
-    measure_atoms: Sequence[SemanticAssertion], bundle: OntologyBundle, *, ops_budget: int
-) -> DerivationRecord | None:
-    """Derive ``Decreased`` only from two numeric measures in one scope."""
+    facts: Sequence[Fact], bundle: OntologyBundle, rules: ReasoningRules
+) -> Iterator[DerivationRecord]:
+    """Compare the counts on both sides of an explicit step, such as edge counts."""
 
-    if len(measure_atoms) < 2 or ops_budget < 2 or "Decreased" not in bundle.signatures():
-        return None
-    ordered = sorted(
-        measure_atoms, key=lambda item: (_span_start(item), _atom_string(item, bundle))
-    )
-    for previous, current in zip(ordered, ordered[1:], strict=False):
-        if len(previous.arguments) < 2 or previous.arguments[1:] != current.arguments[1:]:
-            continue
-        old_value = _numeric_value(previous.arguments[0])
-        new_value = _numeric_value(current.arguments[0])
-        if old_value is None or new_value is None or new_value >= old_value:
-            continue
-        measure_type = previous.argument_types[0]
-        result = _derived_assertion(
-            "Decreased",
-            (previous.arguments[0], current.arguments[0]),
-            (measure_type, measure_type),
-        )
-        result_atom = (
-            f"({predicate_symbol('Decreased', _version_for('Decreased', bundle))} "
-            f"{previous.arguments[0]} {current.arguments[0]})"
-        )
-        return _make_derivation(
-            rule="CardinalityDecrease",
-            premises=(
-                atom_id(_atom_string(previous, bundle)),
-                atom_id(_atom_string(current, bundle)),
-            ),
-            result_atom=result_atom,
-            result_assertion=result,
-            bundle=bundle,
-            ops=2,
-        )
-    return None
+    counts: dict[tuple[str, str], dict[int, Fact]] = defaultdict(dict)
+    steps = defaultdict(list)
+    for fact in _claims(facts):
+        if len(fact.arguments) == 2:
+            steps[fact.predicate].append(fact)
+            count = _TRAILING_COUNT.search(fact.arguments[0])
+            if count:
+                counts[fact.predicate, fact.arguments[1]][int(count[1])] = fact
+    for rule in rules.measures:
+        for step in steps[rule.step]:
+            old, new = (counts.get((rule.measure, x), {}) for x in step.arguments)
+            # Conflicting counts for one subject prove nothing.
+            if len(old) != 1 or len(new) != 1 or min(new) >= min(old):
+                continue
+            if head := _typed_head(rule.result, step.argument_types, bundle):
+                premises = (step, *old.values(), *new.values())
+                yield _derive("CardinalityDecrease", premises, head, step.arguments)
 
 
 def program_desugar(
-    ast_atoms: Sequence[SemanticAssertion], bundle: OntologyBundle, *, ops_budget: int
-) -> DerivationRecord | None:
-    """Lower one explicit ``ForLoop`` AST node to a ``CoreWhileLoop`` node.
-    """
+    facts: Sequence[Fact], bundle: OntologyBundle, rules: ReasoningRules
+) -> Iterator[DerivationRecord]:
+    """Apply each declared rewrite once if its result is well typed and pure."""
 
-    if ops_budget < 3:
-        return None
-    for atom in ast_atoms:
-        if atom.predicate != "ForLoop":
-            continue
-        target = "CoreWhileLoop"
-        signature = bundle.signatures().get(target)
-        if signature is None or len(signature) != len(atom.argument_types):
-            continue
-        if any(actual not in allowed for actual, allowed in zip(atom.argument_types, signature, strict=True)):
-            continue
-        result = atom.model_copy(update={"predicate": target})
-        result_atom = (
-            f"({predicate_symbol(target, _version_for(target, bundle))} "
-            f"{' '.join(atom.arguments)})"
-        )
-        return _make_derivation(
-            rule="ProgramDesugar",
-            premises=(atom_id(_atom_string(atom, bundle)),),
-            result_atom=result_atom,
-            result_assertion=result,
-            bundle=bundle,
-            ops=3,
-        )
+    nodes = defaultdict(list)
+    pure = {}
+    for fact in _claims(facts):
+        nodes[fact.predicate].append(fact)
+        if fact.predicate == rules.pure:
+            pure[fact.arguments] = fact
+    for rule in rules.rewrites:
+        for node in nodes[rule.source]:
+            effects = [pure.get((node.arguments[i],)) for i in rule.pure_arguments]
+            proofs = [fact for fact in effects if fact is not None]
+            types = tuple(node.argument_types[i] for i in rule.arguments)
+            head = _typed_head(rule.target, types, bundle)
+            if head and len(proofs) == len(effects):
+                arguments = tuple(node.arguments[i] for i in rule.arguments)
+                yield _derive("ProgramDesugar", (node, *proofs), head, arguments)
