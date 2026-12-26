@@ -26,7 +26,7 @@ from hybrid_miner.emission.semantic_rules import (
     rule_predicate_view,
     rule_source,
 )
-from hybrid_miner.emission.symbols import component, evidence_symbol
+from hybrid_miner.emission.symbols import component, evidence_symbol, fact_name
 from hybrid_miner.ingestion.admission import excluded_documents
 from hybrid_miner.mining.canonicalize_patterns import (
     Expression,
@@ -101,7 +101,12 @@ def _canonical_term(
         operands = list(clause[1:])
         if predicate.rule and predicate.name != "ExtractedRule":
             operands[1] = rule_predicate_view(operands[1], bundle)
-        terms.append((predicate.name, *operands))
+        name = fact_name(
+            predicate.name,
+            "negative" if predicate.negative else "positive",
+            predicate.modality,
+        )
+        terms.append((name, *operands))
     bare = tuple(terms)
     expression: Expression = bare[0] if len(bare) == 1 else (",", *bare)
     return canonicalize_pattern(render_expression(expression))
@@ -185,6 +190,8 @@ def _record(
     parser_versions: set[str] = set()
     model_revisions: set[str | None] = set()
     factuality_counts: dict[str, int] = {}
+    polarity_counts: dict[str, int] = {}
+    modality_counts: dict[str, int] = {}
     seen_bindings: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
     verified_bindings: list[tuple[dict[str, object], dict[str, str]]] = []
     for binding in bindings:
@@ -287,7 +294,11 @@ def _record(
                 raise ValueError("exact evidence has no document assertion")
             assertion = document.assertions[index]
             predicate = heads[clause[0]]
-            if predicate.name != assertion.predicate:
+            if (
+                predicate.name != assertion.predicate
+                or predicate.negative != (assertion.polarity == "negative")
+                or predicate.modality != assertion.modality
+            ):
                 raise ValueError("exact evidence predicate differs from pattern")
             operands = clause[1:]
             argument_types = assertion.argument_types
@@ -321,6 +332,12 @@ def _record(
             confidences.append(assertion.confidence)
             factuality = assertion.factuality or "unclassified"
             factuality_counts[factuality] = factuality_counts.get(factuality, 0) + 1
+            polarity_counts[assertion.polarity] = (
+                polarity_counts.get(assertion.polarity, 0) + 1
+            )
+            modality_counts[assertion.modality] = (
+                modality_counts.get(assertion.modality, 0) + 1
+            )
         for variable, allowed_types in binding_allowed.items():
             permitted_types.setdefault(variable, set()).update(allowed_types)
         binding_type_trace.append(
@@ -425,6 +442,8 @@ def _record(
                 else {}
             ),
             "factuality_counts": factuality_counts,
+            "polarity_counts": polarity_counts,
+            "modality_counts": modality_counts,
             "minimum_parser_confidence": min(confidences),
             "qualified_pattern": pattern,
             "graph_sha256": row["graph_sha256"],

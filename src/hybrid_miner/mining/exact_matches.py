@@ -38,7 +38,7 @@ from hybrid_miner.emission.symbols import (
     component,
     entity_symbol,
     evidence_symbol,
-    predicate_symbol,
+    fact_head,
 )
 from hybrid_miner.ingestion.admission import (
     DocumentKey,
@@ -175,7 +175,10 @@ def _expected_atom(
         entity_symbol(row.corpus_id, row.document_id, argument)
         for argument in assertion.arguments
     )
-    return f"({predicate_symbol(assertion.predicate, version)} {' '.join(operands)})"
+    head = fact_head(
+        assertion.predicate, version, assertion.polarity, assertion.modality
+    )
+    return f"({head} {' '.join(operands)})"
 
 
 def _evidence_index(
@@ -544,6 +547,8 @@ def _linked_binding(
                 "ontology_version": row.ontology_version,
                 "status": row.assertion.status,
                 "factuality": row.assertion.factuality,
+                "polarity": row.assertion.polarity,
+                "modality": row.assertion.modality,
                 "confidence": row.assertion.confidence,
                 "source_spans": [
                     {

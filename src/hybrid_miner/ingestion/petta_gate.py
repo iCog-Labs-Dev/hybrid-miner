@@ -80,18 +80,25 @@ class _Entry:
 def _schema_atoms(bundle: OntologyBundle) -> list[str]:
     """Compile trusted declarations from the caller's bundle, never metadata."""
     result = [f"(KnownType {symbols.component(t)})" for t in bundle.types]
-    provisional = symbols.predicate_symbol(
-        "ProvisionalRelation", f"{bundle.bundle_id}@{bundle.bundle_version}"
-    )
-    result.append(f"(ProvisionalHead {provisional})")
-    for signature in bundle.predicates:
-        head = symbols.predicate_symbol(signature.name, signature.ontology_version)
-        result.append(f"(PredicateArity {head} {len(signature.argument_types)})")
-        result.extend(
-            f"(AllowedType {head} {index} {symbols.component(kind)})"
-            for index, allowed in enumerate(signature.argument_types)
-            for kind in allowed
+    for polarity, modality in symbols.FACT_VARIANTS:
+        signed = symbols.fact_head(
+            "ProvisionalRelation",
+            f"{bundle.bundle_id}@{bundle.bundle_version}",
+            polarity,
+            modality,
         )
+        result.append(f"(ProvisionalHead {signed})")
+    for signature in bundle.predicates:
+        for polarity, modality in symbols.FACT_VARIANTS:
+            head = symbols.fact_head(
+                signature.name, signature.ontology_version, polarity, modality
+            )
+            result.append(f"(PredicateArity {head} {len(signature.argument_types)})")
+            result.extend(
+                f"(AllowedType {head} {index} {symbols.component(kind)})"
+                for index, allowed in enumerate(signature.argument_types)
+                for kind in allowed
+            )
     return result
 
 
@@ -103,8 +110,11 @@ def _signature_requirements(
         for kind in assertion.argument_types
     ]
     if assertion.predicate == "ProvisionalRelation":
-        head = symbols.predicate_symbol(
-            "ProvisionalRelation", f"{bundle.bundle_id}@{bundle.bundle_version}"
+        head = symbols.fact_head(
+            "ProvisionalRelation",
+            f"{bundle.bundle_id}@{bundle.bundle_version}",
+            assertion.polarity,
+            assertion.modality,
         )
         result.append(f"(schema (ProvisionalHead {head}))")
         return result
@@ -113,7 +123,12 @@ def _signature_requirements(
     )
     if signature is None:
         raise ValueError(f"undeclared predicate {assertion.predicate!r}")
-    head = symbols.predicate_symbol(signature.name, signature.ontology_version)
+    head = symbols.fact_head(
+        signature.name,
+        signature.ontology_version,
+        assertion.polarity,
+        assertion.modality,
+    )
     result.append(f"(schema (PredicateArity {head} {len(assertion.arguments)}))")
     result.extend(
         f"(schema (AllowedType {head} {position} {symbols.component(kind)}))"
@@ -162,7 +177,9 @@ def _entry(
         raise ValueError("bundle_id does not match the selected bundle")
     if payload["bundle_version"] != bundle.bundle_version:
         raise ValueError("bundle_version does not match the selected bundle")
-    head = symbols.predicate_symbol(assertion.predicate, version)
+    head = symbols.fact_head(
+        assertion.predicate, version, assertion.polarity, assertion.modality
+    )
     entities = [
         symbols.entity_symbol(corpus_id, document_id, argument)
         for argument in assertion.arguments

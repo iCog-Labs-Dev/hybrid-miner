@@ -17,6 +17,7 @@ from hybrid_miner.contracts.semantic_document import (
     SemanticAssertion,
     SemanticDocument,
 )
+from hybrid_miner.emission.symbols import RESERVED_PREFIXES
 
 ONTOLOGY_BUNDLE_CONTRACT_VERSION: Literal["ontology-bundle-v1"] = "ontology-bundle-v1"
 _IDENTIFIER_RE = re.compile(r"^[^\s]+$")
@@ -110,6 +111,14 @@ class OntologyBundle(_BundleModel):
             if predicate.name == "ProvisionalRelation":
                 raise ValueError(
                     "ProvisionalRelation is reserved for uncataloged hypotheses"
+                )
+            reserved = next(
+                (p for p in RESERVED_PREFIXES if predicate.name.startswith(p)), None
+            )
+            if reserved is not None:
+                raise ValueError(
+                    f"predicate {predicate.name!r} uses the reserved "
+                    f"{reserved!r} prefix of signed facts"
                 )
             if predicate.name in names:
                 raise ValueError(f"duplicate predicate {predicate.name!r}")

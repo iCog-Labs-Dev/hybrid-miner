@@ -14,7 +14,12 @@ from hybrid_miner.emission.semantic_rules import (
     RULE_HEADS,
     rule_predicate_view,
 )
-from hybrid_miner.emission.symbols import component, predicate_symbol
+from hybrid_miner.emission.symbols import (
+    FACT_VARIANTS,
+    component,
+    fact_head,
+    predicate_symbol,
+)
 from hybrid_miner.ontology import OntologyBundle
 
 PROVISIONAL_RELATION_TYPE = "ProvisionalRelationId"
@@ -26,6 +31,8 @@ class PatternPredicate:
     ontology_version: str
     arity: int | None
     rule: bool = False
+    negative: bool = False
+    modality: str = "none"
 
     @property
     def provisional(self) -> bool:
@@ -63,16 +70,23 @@ class PatternPredicate:
 
 def pattern_predicates(bundle: OntologyBundle) -> dict[str, PatternPredicate]:
     """Include the explicit provisional channel, not unlisted bare heads."""
-    result = {
-        predicate_symbol(item.name, item.ontology_version): PatternPredicate(
-            item.name, item.ontology_version, len(item.argument_types)
-        )
-        for item in bundle.predicates
-    }
+    result: dict[str, PatternPredicate] = {}
     version = f"{bundle.bundle_id}@{bundle.bundle_version}"
-    result[predicate_symbol("ProvisionalRelation", version)] = PatternPredicate(
-        "ProvisionalRelation", version, None
-    )
+    for polarity, modality in FACT_VARIANTS:
+        negative = polarity == "negative"
+        for item in bundle.predicates:
+            head = fact_head(item.name, item.ontology_version, polarity, modality)
+            result[head] = PatternPredicate(
+                item.name,
+                item.ontology_version,
+                len(item.argument_types),
+                negative=negative,
+                modality=modality,
+            )
+        head = fact_head("ProvisionalRelation", version, polarity, modality)
+        result[head] = PatternPredicate(
+            "ProvisionalRelation", version, None, negative=negative, modality=modality
+        )
     result.update(
         {
             predicate_symbol(name, RULE_GRAPH_VERSION): PatternPredicate(
