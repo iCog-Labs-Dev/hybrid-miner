@@ -56,8 +56,8 @@ def _fact(
         operands = [relation]
     else:
         # Alias predicates use their canonical predicate's ontology version,
-        # but keep their source head.  S2 can therefore derive and explain the
-        # canonical atom instead of silently rewriting the extraction.
+        # but keep their source head.  The lw-reasoner can therefore derive and
+        # explain the canonical atom instead of silently rewriting the extraction.
         version = versions[bundle.canonical_predicate(assertion.predicate)]
         operands = []
     head = symbols.fact_head(
@@ -204,14 +204,14 @@ def emit_petta(
                 provenance.open("x", encoding="utf-8", newline="\n")
             )
             created.append(provenance)
-            for predicate in bundle.predicates:
+            for name, predicate in bundle.vocabulary():
                 for polarity, modality in symbols.FACT_VARIANTS:
                     head = symbols.fact_head(
-                        predicate.name, predicate.ontology_version, polarity, modality
+                        name, predicate.ontology_version, polarity, modality
                     )
                     metadata_writer.write(
                         f"(PredicateIdentity {head} "
-                        f"{symbols.component(predicate.name)} "
+                        f"{symbols.component(name)} "
                         f"{symbols.component(predicate.ontology_version)})\n"
                     )
                     for position, allowed in enumerate(predicate.argument_types):

@@ -186,8 +186,11 @@ def test_signed_heads_never_collide_with_catalog_heads() -> None:
         if not predicate.rule
     }
 
-    # every catalog predicate and ProvisionalRelation, once per sign and modality
-    assert len(facts) == len(FACT_VARIANTS) * (len(bundle.predicates) + 1)
+    # every catalog predicate and ProvisionalRelation, once per sign and modality,
+    # plus one lw-reasoner contradiction head per catalog predicate
+    assert len(facts) == len(FACT_VARIANTS) * (len(bundle.predicates) + 1) + len(
+        bundle.predicates
+    )
     for predicate in bundle.predicates:
         positive = fact_head(predicate.name, predicate.ontology_version)
         negative = fact_head(predicate.name, predicate.ontology_version, "negative")

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -112,14 +113,15 @@ class OntologyBundle(_BundleModel):
                 raise ValueError(
                     "ProvisionalRelation is reserved for uncataloged hypotheses"
                 )
-            reserved = next(
-                (p for p in RESERVED_PREFIXES if predicate.name.startswith(p)), None
-            )
-            if reserved is not None:
-                raise ValueError(
-                    f"predicate {predicate.name!r} uses the reserved "
-                    f"{reserved!r} prefix of signed facts"
+            for name in (predicate.name, *predicate.aliases):
+                reserved = next(
+                    (p for p in RESERVED_PREFIXES if name.startswith(p)), None
                 )
+                if reserved is not None:
+                    raise ValueError(
+                        f"predicate {name!r} uses the reserved "
+                        f"{reserved!r} prefix of signed facts"
+                    )
             if predicate.name in names:
                 raise ValueError(f"duplicate predicate {predicate.name!r}")
             names.add(predicate.name)
@@ -128,7 +130,7 @@ class OntologyBundle(_BundleModel):
                     f"predicate {predicate.name!r} collides with an existing alias"
                 )
             for alias in predicate.aliases:
-                if alias in names or alias in all_aliases:
+                if alias in names | all_aliases | {"ProvisionalRelation"}:
                     raise ValueError(f"duplicate alias {alias!r}")
                 all_aliases.add(alias)
             if predicate.ontology_version not in known_versions:
@@ -144,14 +146,19 @@ class OntologyBundle(_BundleModel):
                     )
         return self
 
+    def vocabulary(self) -> Iterator[tuple[str, PredicateSignature]]:
+        """Every accepted spelling, canonical or alias, with its signature."""
+
+        for predicate in self.predicates:
+            for name in (predicate.name, *predicate.aliases):
+                yield name, predicate
+
     def signatures(self) -> dict[str, tuple[frozenset[str], ...]]:
         """Compile the shape expected by SemanticDocument signature checks."""
 
         return {
-            predicate.name: tuple(
-                frozenset(allowed) for allowed in predicate.argument_types
-            )
-            for predicate in self.predicates
+            name: tuple(frozenset(allowed) for allowed in predicate.argument_types)
+            for name, predicate in self.vocabulary()
         }
 
     def validate_document(self, document: SemanticDocument) -> SemanticDocument:
@@ -220,11 +227,7 @@ class OntologyBundle(_BundleModel):
                     errors=("provisional relation duplicates a catalog predicate",),
                 )
             return ValidationResult(ok=True)
-        # Aliases are valid input vocabulary.  Validation is performed against
-        # the canonical signature while emission retains the source name for
-        # a traceable AliasNormalize derivation.
-        canonical = self.canonical_predicate(assertion.predicate)
-        expected = signatures.get(canonical)
+        expected = signatures.get(assertion.predicate)
         if expected is None:
             return ValidationResult(
                 ok=False,

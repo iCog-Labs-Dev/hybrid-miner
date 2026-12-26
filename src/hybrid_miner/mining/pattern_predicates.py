@@ -15,6 +15,7 @@ from hybrid_miner.emission.semantic_rules import (
     rule_predicate_view,
 )
 from hybrid_miner.emission.symbols import (
+    CONTRADICTED_PREFIX,
     FACT_VARIANTS,
     component,
     fact_head,
@@ -74,10 +75,10 @@ def pattern_predicates(bundle: OntologyBundle) -> dict[str, PatternPredicate]:
     version = f"{bundle.bundle_id}@{bundle.bundle_version}"
     for polarity, modality in FACT_VARIANTS:
         negative = polarity == "negative"
-        for item in bundle.predicates:
-            head = fact_head(item.name, item.ontology_version, polarity, modality)
+        for name, item in bundle.vocabulary():
+            head = fact_head(name, item.ontology_version, polarity, modality)
             result[head] = PatternPredicate(
-                item.name,
+                name,
                 item.ontology_version,
                 len(item.argument_types),
                 negative=negative,
@@ -86,6 +87,11 @@ def pattern_predicates(bundle: OntologyBundle) -> dict[str, PatternPredicate]:
         head = fact_head("ProvisionalRelation", version, polarity, modality)
         result[head] = PatternPredicate(
             "ProvisionalRelation", version, None, negative=negative, modality=modality
+        )
+    for item in bundle.predicates:
+        name = CONTRADICTED_PREFIX + item.name
+        result[predicate_symbol(name, item.ontology_version)] = PatternPredicate(
+            name, item.ontology_version, len(item.argument_types)
         )
     result.update(
         {

@@ -88,10 +88,10 @@ def _schema_atoms(bundle: OntologyBundle) -> list[str]:
             modality,
         )
         result.append(f"(ProvisionalHead {signed})")
-    for signature in bundle.predicates:
+    for name, signature in bundle.vocabulary():
         for polarity, modality in symbols.FACT_VARIANTS:
             head = symbols.fact_head(
-                signature.name, signature.ontology_version, polarity, modality
+                name, signature.ontology_version, polarity, modality
             )
             result.append(f"(PredicateArity {head} {len(signature.argument_types)})")
             result.extend(
@@ -118,13 +118,11 @@ def _signature_requirements(
         )
         result.append(f"(schema (ProvisionalHead {head}))")
         return result
-    signature = next(
-        (p for p in bundle.predicates if p.name == assertion.predicate), None
-    )
+    signature = dict(bundle.vocabulary()).get(assertion.predicate)
     if signature is None:
         raise ValueError(f"undeclared predicate {assertion.predicate!r}")
     head = symbols.fact_head(
-        signature.name,
+        assertion.predicate,
         signature.ontology_version,
         assertion.polarity,
         assertion.modality,
@@ -159,7 +157,7 @@ def _entry(
     evidence_id = symbols.evidence_symbol(corpus_id, document_id, index)
     if payload["evidence_id"] != evidence_id:
         raise ValueError("evidence_id does not match document identity")
-    signatures = {item.name: item for item in bundle.predicates}
+    signatures = dict(bundle.vocabulary())
     if assertion.predicate == "ProvisionalRelation":
         version = f"{bundle.bundle_id}@{bundle.bundle_version}"
         assert assertion.provisional_relation_id is not None
