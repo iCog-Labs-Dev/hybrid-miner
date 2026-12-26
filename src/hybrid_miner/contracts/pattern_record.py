@@ -53,7 +53,7 @@ class PatternProvenance(_ContractModel):
     reasoner_version: str | None = None
     model_version: str | None = None
     experiment_version: str | None = None
-    semantic_mode: Literal["S1", "S2"] = "S1"
+    semantic_mode: Literal["S1", "lw-reasoner"] = "S1"
 
     @field_validator("corpus_id", "parser_version")
     @classmethod
@@ -335,13 +335,11 @@ def validate_extraction_pattern_record(record: PatternRecord) -> PatternRecord:
 
 
 def validate_derivation_pattern_record(record: PatternRecord) -> PatternRecord:
-    """Validate a pattern-record-v2 produced by S2 semantic construction."""
+    """Validate a pattern-record-v2 produced with the lw-reasoner."""
 
     violations: list[str] = []
     if record.semantic_level not in {"extracted", "derived", "mixed"}:
-        violations.append(
-            "semantic_level must be extracted, derived, or mixed"
-        )
+        violations.append("semantic_level must be extracted, derived, or mixed")
     if not record.generator_history:
         violations.append("generator_history is required for mined records")
     if record.provenance.miner_version is None:

@@ -121,18 +121,20 @@ def test_existing_support_output_fails_before_admission(tmp_path, monkeypatch) -
         admitted_support.mine_admitted_support(bundle=_bundle(), **paths)
 
 
-def test_s2_requires_artifacts_before_admission(tmp_path, monkeypatch) -> None:
+def test_lw_reasoner_requires_artifacts_before_admission(tmp_path, monkeypatch) -> None:
     def unexpected_admission(**_kwargs):
         raise AssertionError("admission must not run")
 
     monkeypatch.setattr(admitted_support, "gate_emitted_facts", unexpected_admission)
     with pytest.raises(ValueError, match="requires --derived-atoms"):
         admitted_support.mine_admitted_support(
-            bundle=_bundle(), **_paths(tmp_path), semantic_mode="S2"
+            bundle=_bundle(), **_paths(tmp_path), semantic_mode="lw-reasoner"
         )
 
 
-def test_s2_keeps_only_derivations_grounded_in_admitted_facts(tmp_path, monkeypatch) -> None:
+def test_lw_reasoner_keeps_only_derivations_grounded_in_admitted_facts(
+    tmp_path, monkeypatch
+) -> None:
     paths = _paths(tmp_path)
     admitted = tmp_path / "gate-returned.metta"
     kept = "(Event@upper-v1 kept)"
@@ -152,17 +154,25 @@ def test_s2_keeps_only_derivations_grounded_in_admitted_facts(tmp_path, monkeypa
     derived = tmp_path / "derived.metta"
     accepted_result = "(Event@upper-v1 derived-kept)"
     rejected_result = "(Event@upper-v1 derived-rejected)"
-    derived.write_text(accepted_result + "\n" + rejected_result + "\n", encoding="utf-8")
+    derived.write_text(
+        accepted_result + "\n" + rejected_result + "\n", encoding="utf-8"
+    )
     derivations = tmp_path / "derivations.jsonl"
     derivations.write_text(
         DerivationRecord.create(
-            premises=(atom_id(kept),), rule="AliasNormalize", operator_version="v3",
-            result_atom=accepted_result, ops=1,
+            premises=(atom_id(kept),),
+            rule="AliasNormalize",
+            operator_version="v3",
+            result_atom=accepted_result,
+            ops=1,
         ).to_canonical_json()
         + "\n"
         + DerivationRecord.create(
-            premises=(atom_id("(Event@upper-v1 rejected)"),), rule="AliasNormalize",
-            operator_version="v3", result_atom=rejected_result, ops=1,
+            premises=(atom_id("(Event@upper-v1 rejected)"),),
+            rule="AliasNormalize",
+            operator_version="v3",
+            result_atom=rejected_result,
+            ops=1,
         ).to_canonical_json()
         + "\n",
         encoding="utf-8",
@@ -175,12 +185,14 @@ def test_s2_keeps_only_derivations_grounded_in_admitted_facts(tmp_path, monkeypa
         "mine_support",
         lambda **kwargs: (received.append(kwargs["atoms_path"]) or mining),
     )
-    monkeypatch.setattr(admitted_support, "write_support_jsonl", lambda _run, path: Path(path))
+    monkeypatch.setattr(
+        admitted_support, "write_support_jsonl", lambda _run, path: Path(path)
+    )
 
     result = admitted_support.mine_admitted_support(
         bundle=_bundle(),
         **paths,
-        semantic_mode="S2",
+        semantic_mode="lw-reasoner",
         derived_atoms_path=derived,
         derivations_path=derivations,
     )

@@ -9,12 +9,12 @@ import sys
 from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
-from hybrid_miner.contracts.derivation_record import DerivationRecord
 from hybrid_miner.contracts.pattern_record import (
     PatternProvenance,
     PatternRecord,
+    SemanticLevel,
     SourceSpan,
     TypeConstraint,
     validate_derivation_pattern_record,
@@ -26,7 +26,13 @@ from hybrid_miner.emission.semantic_rules import (
     rule_predicate_view,
     rule_source,
 )
-from hybrid_miner.emission.symbols import component, evidence_symbol, fact_name
+from hybrid_miner.emission.symbols import (
+    CONTRADICTED_PREFIX,
+    component,
+    entity_symbol,
+    evidence_symbol,
+    fact_name,
+)
 from hybrid_miner.ingestion.admission import excluded_documents
 from hybrid_miner.mining.canonicalize_patterns import (
     Expression,
@@ -36,6 +42,8 @@ from hybrid_miner.mining.canonicalize_patterns import (
 from hybrid_miner.mining.exact_matches import (
     EvidenceEntry,
     _binding_order,
+    _derivation_index,
+    _Derived,
     _documents,
     _evidence_index,
     _facts,
@@ -60,35 +68,6 @@ def _pattern_id(bundle: OntologyBundle, pattern: str) -> str:
         separators=(",", ":"),
     )
     return f"pattern-{hashlib.sha256(payload.encode('utf-8')).hexdigest()}"
-
-
-def _compute_semantic_profile(
-    verified_bindings: list[tuple[dict[str, object], dict[str, str]]],
-    *,
-    derivations_index: dict[str, DerivationRecord],
-) -> tuple[str, tuple[str, ...]]:
-    """Compute the S2 level and the derivations used by verified bindings."""
-
-    extracted = 0
-    derived = 0
-    derivation_ids: set[str] = set()
-    for recovered, _values in verified_bindings:
-        facts = recovered.get("facts")
-        if not isinstance(facts, tuple):
-            continue
-        for atom in facts:
-            if atom in derivations_index:
-                derived += 1
-                derivation_ids.add(derivations_index[atom].derivation_id)
-            else:
-                extracted += 1
-    if derived > 0 and extracted > 0:
-        level = "mixed"
-    elif derived > 0:
-        level = "derived"
-    else:
-        level = "extracted"
-    return level, tuple(sorted(derivation_ids))
 
 
 def _canonical_term(
@@ -120,9 +99,10 @@ def _record(
     documents: dict[tuple[str, str], SemanticDocument],
     evidence: dict[str, tuple[EvidenceEntry, ...]],
     graph_sha256: str,
-    semantic_mode: Literal["S1", "S2"] = "S1",
-    derivations_index: dict[str, DerivationRecord] | None = None,
+    semantic_mode: Literal["S1", "lw-reasoner"] = "S1",
+    derivations: dict[str, _Derived] | None = None,
 ) -> PatternRecord:
+    derivations = derivations or {}
     pattern = row.get("pattern")
     bindings = row.get("exact_bindings")
     if not isinstance(pattern, str) or not isinstance(bindings, list) or not bindings:
@@ -215,6 +195,7 @@ def _record(
             facts=facts,
             evidence=evidence,
             documents=documents,
+            derivations=derivations,
         )
         if json.dumps(recovered, sort_keys=True) != json.dumps(binding, sort_keys=True):
             raise ValueError("exact binding disagrees with source evidence")
@@ -243,6 +224,10 @@ def _record(
         if not isinstance(corpus_id, str) or not isinstance(document_id, str):
             raise ValueError("exact binding lacks source identity")
         document = documents[(corpus_id, document_id)]
+        entity_types = {
+            entity_symbol(corpus_id, document_id, entity.id): entity.type
+            for entity in document.entities
+        }
         binding_types: dict[str, str] = {}
         binding_allowed: dict[str, set[str]] = {}
         corpus_ids.add(corpus_id)
@@ -294,14 +279,19 @@ def _record(
                 raise ValueError("exact evidence has no document assertion")
             assertion = document.assertions[index]
             predicate = heads[clause[0]]
-            if (
+            operands = clause[1:]
+            argument_types = assertion.argument_types
+            if "derivation_id" in linked_row:
+                # The evidence is a premise; only the result has this clause's shape.
+                argument_types = tuple(
+                    entity_types[values.get(operand, operand)] for operand in operands
+                )
+            elif (
                 predicate.name != assertion.predicate
                 or predicate.negative != (assertion.polarity == "negative")
                 or predicate.modality != assertion.modality
             ):
                 raise ValueError("exact evidence predicate differs from pattern")
-            operands = clause[1:]
-            argument_types = assertion.argument_types
             if predicate.provisional:
                 relation_id = assertion.provisional_relation_id
                 if relation_id is None:
@@ -318,7 +308,7 @@ def _record(
             allowed = (
                 tuple(frozenset((kind,)) for kind in argument_types)
                 if predicate.provisional
-                else signatures[assertion.predicate]
+                else signatures[predicate.name.removeprefix(CONTRADICTED_PREFIX)]
             )
             constrain_variables(
                 operands,
@@ -353,7 +343,10 @@ def _record(
     ontology_groundings = tuple(
         sorted(
             {
-                f"{heads[clause[0]].ontology_version}:{heads[clause[0]].name}"
+                f"{heads[clause[0]].ontology_version}:"
+                + bundle.canonical_predicate(
+                    heads[clause[0]].name.removeprefix(CONTRADICTED_PREFIX)
+                )
                 for clause in clauses
             }
         )
@@ -362,24 +355,26 @@ def _record(
         variable: next(iter(allowed)) if len(allowed) == 1 else tuple(sorted(allowed))
         for variable, allowed in permitted_types.items()
     }
-    use_s2 = semantic_mode == "S2"
-    if use_s2:
-        if derivations_index is None:
-            raise ValueError("S2 pattern records require derivations")
-        sem_level, deriv_ids = _compute_semantic_profile(
-            verified_bindings,
-            derivations_index=derivations_index,
-        )
-    else:
-        sem_level, deriv_ids = "extracted", ()
+    use_lw_reasoner = semantic_mode == "lw-reasoner"
+    matched = {
+        atom
+        for recovered, _ in verified_bindings
+        for atom in cast(tuple[str, ...], recovered["facts"])
+    }
+    traces = {a: derivations[a].record for a in matched if a in derivations}
+    level: SemanticLevel = (
+        "extracted" if not traces else "mixed" if matched - traces.keys() else "derived"
+    )
     record = PatternRecord(
-        contract_version="pattern-record-v2" if use_s2 else "pattern-record-v1",
+        contract_version=(
+            "pattern-record-v2" if use_lw_reasoner else "pattern-record-v1"
+        ),
         id=_pattern_id(bundle, pattern),
         canonical_term=_canonical_term(clauses, bundle),
         interface_variables=variables,
         existential_variables=(),
         type_constraints=types,
-        semantic_level=sem_level,  # type: ignore[arg-type]
+        semantic_level=level,
         ontology_groundings=ontology_groundings,
         semantic_consequences=None,
         source_spans=tuple(
@@ -394,6 +389,9 @@ def _record(
             ontology_versions=bundle.ontology_versions,
             source_document_ids=tuple(sorted(source_ids)),
             miner_version=miner_revision,
+            reasoner_version=(
+                ",".join(sorted({t.operator_version for t in traces.values()})) or None
+            ),
             model_version=(
                 next(iter(model_revisions)) if len(model_revisions) == 1 else None
             ),
@@ -441,6 +439,16 @@ def _record(
                 if provisional
                 else {}
             ),
+            **(
+                {
+                    "derivations": [
+                        trace.model_dump(mode="json")
+                        for _, trace in sorted(traces.items())
+                    ]
+                }
+                if traces
+                else {}
+            ),
             "factuality_counts": factuality_counts,
             "polarity_counts": polarity_counts,
             "modality_counts": modality_counts,
@@ -454,9 +462,9 @@ def _record(
         causal_statistics=None,
         runtime_cost=None,
         status="candidate",
-        derivation_ids=deriv_ids,
+        derivation_ids=tuple(sorted(t.derivation_id for t in traces.values())),
     )
-    if use_s2:
+    if use_lw_reasoner:
         return validate_derivation_pattern_record(record)
     return validate_extraction_pattern_record(record)
 
@@ -471,7 +479,7 @@ def build_pattern_records(
     output_path: Path,
     rejected_path: Path,
     admission_path: Path | None = None,
-    semantic_mode: Literal["S1", "S2"] = "S1",
+    semantic_mode: Literal["S1", "lw-reasoner"] = "S1",
     derivations_path: Path | None = None,
 ) -> tuple[int, int]:
     """Materialize candidates; quarantine representationally invalid matches."""
@@ -508,14 +516,11 @@ def build_pattern_records(
         semantic_mode=semantic_mode,
     )
     graph_sha256 = hashlib.sha256(atoms_path.read_bytes()).hexdigest()
-    derivations_index: dict[str, DerivationRecord] | None = None
-    if semantic_mode == "S2":
-        if derivations_path is None or not derivations_path.is_file():
-            raise ValueError("S2 pattern records require a derivations file")
-        derivations_index = {}
-        for line in _json_lines(derivations_path):
-            deriv_record = DerivationRecord.from_canonical_json(line)
-            derivations_index[deriv_record.result_atom] = deriv_record
+    derivations = (
+        _derivation_index(derivations_path, facts, evidence)
+        if semantic_mode == "lw-reasoner"
+        else None
+    )
     accepted: list[str] = []
     rejected: list[str] = []
     for number, line in enumerate(_json_lines(exact_path), start=1):
@@ -532,7 +537,7 @@ def build_pattern_records(
                     evidence=evidence,
                     graph_sha256=graph_sha256,
                     semantic_mode=semantic_mode,
-                    derivations_index=derivations_index,
+                    derivations=derivations,
                 ).to_canonical_json()
             )
         except (ValueError, KeyError) as error:
@@ -583,7 +588,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--admission", type=Path)
     parser.add_argument(
         "--semantic-mode",
-        choices=["S1", "S2"],
+        choices=["S1", "lw-reasoner"],
         default="S1",
     )
     parser.add_argument("--derivations", type=Path)
