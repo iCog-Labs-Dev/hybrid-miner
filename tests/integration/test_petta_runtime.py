@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from hybrid_miner.compare import compare_runs
 from hybrid_miner.contracts import PatternRecord, SemanticDocument
 from hybrid_miner.emission.emit_petta import emit_petta
 from hybrid_miner.emission.symbols import entity_symbol, fact_head, predicate_symbol
@@ -25,6 +26,8 @@ from hybrid_miner.mining.admitted_support import (
 from hybrid_miner.mining.build_pattern_records import build_pattern_records
 from hybrid_miner.mining.exact_matches import _query_bindings, recover_exact_matches
 from hybrid_miner.ontology import OntologyBundle
+from hybrid_miner.reasoning import ReasoningRules
+from hybrid_miner.reasoning.dispatch import OPERATORS, run_operators
 
 
 @pytest.mark.parametrize("channel", ["catalog", "provisional", "rule"])
@@ -1016,3 +1019,200 @@ def test_real_petta_admission_mining_and_exact_bindings(
         len((tmp_path / "blocked-quarantine.jsonl").read_text().splitlines())
         == evidence_count
     )
+
+
+def test_real_petta_lw_reasoner_derivations_reach_records(tmp_path: Path) -> None:
+    """Every operator's result is mined, traced to its source, and comparable."""
+    signatures = {
+        "Purchased": ["Person", "Item"],
+        "Attended": ["Person", "Event"],
+        "Before": ["Event", "Event"],
+        "Pending": ["Task"],
+        "Resolved": ["Task"],
+        "Fulfills": ["Event", "Task"],
+        "EdgeCount": ["Count", "Graph"],
+        "DeletesEdge": ["Graph", "Graph"],
+        "Decreased": ["Graph", "Graph"],
+        "ForLoop": ["Node", "Node", "Node"],
+        "While": ["Node", "Node"],
+        "Owns": ["Person", "Task"],
+        "Drew": ["Person", "Graph"],
+        "Wrote": ["Person", "Node"],
+    }
+    # A result never pairs with its own premises, so each one also touches an
+    # independent fact that mining can join it to.
+    assertions = [
+        ("Bought", ["p", "i"]),
+        ("Attended", ["p", "e1"]),
+        ("Attended", ["p", "e1"], "negative"),
+        ("Before", ["e1", "e2"]),
+        ("Before", ["e2", "e3"]),
+        ("Pending", ["t"]),
+        ("Fulfills", ["e3", "t"]),
+        ("EdgeCount", ["n-10", "g1"]),
+        ("EdgeCount", ["n-8", "g2"]),
+        ("DeletesEdge", ["g1", "g2"]),
+        ("ForLoop", ["loop", "cond", "body"]),
+        ("Owns", ["p", "t"]),
+        ("Drew", ["p", "g1"]),
+        ("Wrote", ["p", "loop"]),
+    ]
+    bundle = OntologyBundle.model_validate(
+        {
+            "contract_version": "ontology-bundle-v1",
+            "bundle_id": "lw-reasoner",
+            "bundle_version": "1",
+            "ontology_versions": ["v1"],
+            "types": sorted({kind for kinds in signatures.values() for kind in kinds}),
+            "predicates": [
+                {
+                    "name": name,
+                    "ontology_version": "v1",
+                    "argument_types": [[kind] for kind in kinds],
+                    "aliases": ["Bought"] if name == "Purchased" else [],
+                }
+                for name, kinds in signatures.items()
+            ],
+        }
+    )
+    rules = ReasoningRules.model_validate(
+        {
+            "transitions": [
+                {"state": "Pending", "event": "Fulfills", "next_state": "Resolved"}
+            ],
+            "measures": [
+                {"measure": "EdgeCount", "step": "DeletesEdge", "result": "Decreased"}
+            ],
+            "rewrites": [{"source": "ForLoop", "target": "While", "arguments": [0, 2]}],
+        }
+    )
+    entities: dict[str, str] = {}
+    rows = []
+    for name, arguments, *polarity in assertions:
+        types = signatures[bundle.canonical_predicate(name)]
+        entities.update(zip(arguments, types, strict=True))
+        rows.append(
+            {
+                "predicate": name,
+                "arguments": arguments,
+                "argument_types": types,
+                "polarity": polarity[0] if polarity else "positive",
+                "status": "extracted-hypothesis",
+                "confidence": 0.9,
+                "source_spans": [{"start": 0, "end": 1}],
+            }
+        )
+    source = tmp_path / "documents.jsonl"
+    with source.open("w", encoding="utf-8", newline="\n") as handle:
+        for number in (1, 2):
+            document = SemanticDocument.model_validate(
+                {
+                    "document_id": f"doc-{number}",
+                    "corpus_id": "lw-reasoner",
+                    "source_text": "N.",
+                    "parser": {
+                        "model": "fixture",
+                        "parser_version": "1",
+                        "prompt_version": "1",
+                        "ontology_versions": ["v1"],
+                    },
+                    "entities": [{"id": i, "type": t} for i, t in entities.items()],
+                    "assertions": rows,
+                }
+            )
+            handle.write(document.canonical_json() + "\n")
+    atoms, metadata, provenance = (tmp_path / n for n in ("facts", "meta", "prov"))
+    emit_petta(
+        bundle=bundle,
+        input_path=source,
+        atoms_path=atoms,
+        metadata_path=metadata,
+        provenance_path=provenance,
+    )
+    derived, derivations = tmp_path / "derived", tmp_path / "derivations"
+    run = run_operators(
+        bundle=bundle,
+        rules=rules,
+        atoms_path=atoms,
+        provenance_path=provenance,
+        derived_output_path=derived,
+        derivations_output_path=derivations,
+    )
+    assert (run.derived_atoms, run.exhausted) == (2 * len(OPERATORS), ())
+
+    petta, miner = _runtime_root("PETTA_ROOT"), _runtime_root("MINER_ROOT")
+    for mode in ("S1", "lw-reasoner"):
+        out = tmp_path / mode
+        out.mkdir()
+        lw_reasoner = mode == "lw-reasoner"
+        mined = mine_admitted_support(
+            bundle=bundle,
+            documents_path=source,
+            emitted_atoms_path=atoms,
+            metadata_path=metadata,
+            provenance_path=provenance,
+            petta_root=petta,
+            miner_root=miner,
+            admitted_atoms_path=out / "admitted.metta",
+            admission_path=out / "admission.json",
+            quarantine_path=out / "quarantine",
+            support_path=out / "support",
+            semantic_mode=mode,
+            derived_atoms_path=derived if lw_reasoner else None,
+            derivations_path=derivations if lw_reasoner else None,
+        )
+        assert mined.admission.rejected_documents == 0
+        graph = mined.combined_atoms_path or out / "admitted.metta"
+        shared = {
+            "bundle": bundle,
+            "documents_path": source,
+            "atoms_path": graph,
+            "provenance_path": provenance,
+            "admission_path": mined.combined_admission_path or out / "admission.json",
+            "semantic_mode": mode,
+            "derivations_path": derivations if lw_reasoner else None,
+        }
+        recover_exact_matches(
+            **shared,
+            support_path=out / "support",
+            petta_root=petta,
+            miner_root=miner,
+            output_path=out / "exact",
+            rejected_path=out / "exact-rejected",
+        )
+        _, rejected = build_pattern_records(
+            **shared,
+            exact_path=out / "exact",
+            output_path=out / "records",
+            rejected_path=out / "records-rejected",
+        )
+        assert rejected == 0, (out / "records-rejected").read_text(encoding="utf-8")
+
+    extracted = set((tmp_path / "S1" / "admitted.metta").read_text().splitlines())
+    assert extracted < set(graph.read_text().splitlines())
+    records = [
+        PatternRecord.from_canonical_json(line)
+        for line in (tmp_path / "lw-reasoner" / "records").read_text().splitlines()
+    ]
+    traces = [
+        t for r in records for t in (r.expensive_trace or {}).get("derivations", ())
+    ]
+    assert {trace["rule"] for trace in traces} == set(OPERATORS)
+    assert {trace["derivation_id"] for trace in traces} == {
+        item for record in records for item in record.derivation_ids
+    }
+    assert {r.semantic_level for r in records} >= {"extracted", "mixed"}
+    report = compare_runs(
+        s1_records=tmp_path / "S1" / "records",
+        lw_reasoner_records=tmp_path / "lw-reasoner" / "records",
+        admitted_atoms=tmp_path / "S1" / "admitted.metta",
+        derivations=derivations,
+    )
+    assert (
+        report["templates"]["only_lw_reasoner"] and not report["templates"]["only_s1"]
+    )
+    assert report["predicates"]["Before@v1"] == {
+        "extracted_only": 4,
+        "derived_only": 2,
+        "both": 0,
+    }
