@@ -46,7 +46,7 @@ On a toy purchasing domain with `Buyer(Buyer)`, `Purchased(Buyer, Product)`, `Pr
 
 ## 5. Known Limitations
 
-- The base branch's `canonicalize_pattern` caps conjunctions at **6 clauses** (`_MAX_COMMUTATIVE_CLAUSES = 6`). Starting from 2-clause depth-0 patterns, depths `0..4` (up to 6 clauses) work; attempting to canonicalize a 7-clause candidate raises `ValueError` until canonicalization optimization (PR #8) is merged.
+- `petta_runner` delegates conjunction-size enforcement directly to `canonicalize_pattern` without hardcoding a clause cap. On `main` (`_MAX_COMMUTATIVE_CLAUSES = 6`), depths `0..4` (2–6 clauses) are supported and 7+ clause conjunctions raise `ValueError`; once canonicalization optimization (PR #8) is merged into `main`, `>6`-clause expansion works automatically with no additional changes to this branch.
 - `write_support_jsonl` keeps the existing 5-field `support.jsonl` contract (`graph_sha256`, `miner_revision`, `pattern`, `petta_revision`, `support`) so `exact_matches.py` and `build_pattern_records.py` remain compatible without schema changes.
 - Only single-clause frontier expansion is implemented here; motif gluing, bundle expansion, direct proposals, rare exploration, and resource budgets are out of scope.
 
