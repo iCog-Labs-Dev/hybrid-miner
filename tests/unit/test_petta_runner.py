@@ -437,9 +437,16 @@ def test_mine_support_depths_zero_to_three_on_toy_facts(
     assert run3.max_depth == 3
 
 
-def test_exceeding_six_clauses_reports_clear_canonicalizer_limit() -> None:
+def test_canonicalizer_conjunction_size_error_is_contextualized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     frontier = ("(, (A $v0) (B $v0) (C $v0) (D $v0) (E $v0) (F $v0))",)
-    with pytest.raises(ValueError, match="at most 6 clauses"):
+
+    def raise_size_error(_pattern: str) -> str:
+        raise ValueError("unsupported conjunction size")
+
+    monkeypatch.setattr(petta_runner, "canonicalize_pattern", raise_size_error)
+    with pytest.raises(ValueError, match="cannot canonicalize 7-clause conjunction"):
         _expand_frontier(frontier, ("(G $x)",))
 
 

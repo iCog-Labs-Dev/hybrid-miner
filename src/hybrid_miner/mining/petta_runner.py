@@ -62,7 +62,6 @@ _SEED = re.compile(r"^\(SeedPattern (?P<pattern>.+) (?P<support>\d+)\)$")
 _CANDIDATE_SUPPORT = re.compile(
     r"^\(CandidateSupport (?P<index>\d+) (?P<support>\d+)\)$"
 )
-_MAX_BASE_CONJUNCTION_CLAUSES = 6
 _UNKNOWN_PREDICATE_POLICIES = ("allow", "reject")
 
 
@@ -365,14 +364,16 @@ def _expand_frontier(
                 if not valid:
                     record_rejection(reason)
                     continue
-                if len(candidate_clauses) > _MAX_BASE_CONJUNCTION_CLAUSES:
-                    raise ValueError(
-                        f"cannot canonicalize {len(candidate_clauses)}-clause "
-                        f"conjunction; base canonicalizer supports at most "
-                        f"{_MAX_BASE_CONJUNCTION_CLAUSES} clauses"
-                    )
                 expanded = render_expression((",", *candidate_clauses))
-                canonical = canonicalize_pattern(expanded)
+                try:
+                    canonical = canonicalize_pattern(expanded)
+                except ValueError as error:
+                    if "unsupported conjunction size" in str(error):
+                        raise ValueError(
+                            f"cannot canonicalize {len(candidate_clauses)}-clause "
+                            f"conjunction: {error}"
+                        ) from error
+                    raise
                 if (
                     seen_patterns is not None and canonical in seen_patterns
                 ) or canonical in candidates:
