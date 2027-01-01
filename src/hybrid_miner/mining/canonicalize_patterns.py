@@ -221,4 +221,4 @@ def canonicalize_pattern(pattern: str) -> str:
     if expression[0] != ",":
         rendered, _ = _alpha_normalize_with_map(expression, {})
         return rendered
-    return canonicalize_clauses(_flatten_conjunction(expression))
+    return canonicalize_clauses(expression[1:])
