@@ -8,7 +8,11 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
+from hybrid_miner.contracts.derivation_record import DerivationRecord
+from hybrid_miner.emission.symbols import atom_id
+from hybrid_miner.ingestion.admission import AdmissionManifest, file_digest
 from hybrid_miner.ingestion.petta_gate import GateResult, gate_emitted_facts
 from hybrid_miner.mining.petta_runner import (
     MiningRun,
@@ -27,6 +31,10 @@ class AdmittedSupportRun:
     admission: GateResult
     mining: MiningRun
     support_path: Path
+    combined_atoms_path: Path | None = None
+    combined_admission_path: Path | None = None
+    derived_atom_count: int = 0
+    derivation_count: int = 0
 
 
 def mine_admitted_support(
@@ -45,12 +53,13 @@ def mine_admitted_support(
     min_support: int = 2,
     swipl: str = "swipl",
     timeout_seconds: int = 120,
+    semantic_mode: Literal["S1", "lw-reasoner"] = "S1",
+    derived_atoms_path: str | Path | None = None,
+    derivations_path: str | Path | None = None,
+    combined_output_path: str | Path | None = None,
+    combined_admission_path: str | Path | None = None,
 ) -> AdmittedSupportRun:
-    """Admit emitted facts, then mine only the returned admitted graph.
-
-    This is the integrated entry point. The raw-graph mining CLI remains
-    available separately for standalone use of hybrid-miner.
-    """
+    """Admit base facts, then mine them with lw-reasoner derivations if requested."""
 
     manifest = (
         Path(admission_path)
@@ -79,6 +88,42 @@ def mine_admitted_support(
     ):
         raise ValueError("min_support must be a positive integer")
 
+    derived_file = derivations_file = combined_path = combined_admission = None
+    if semantic_mode == "lw-reasoner":
+        if derived_atoms_path is None or derivations_path is None:
+            raise ValueError(
+                "lw-reasoner mining requires --derived-atoms and --derivations"
+            )
+        admitted = Path(admitted_atoms_path)
+        derived_file = Path(derived_atoms_path)
+        derivations_file = Path(derivations_path)
+        combined_path = Path(
+            combined_output_path
+            or admitted.with_name(admitted.stem + ".combined.metta")
+        )
+        combined_admission = Path(
+            combined_admission_path
+            or admitted.with_name(admitted.stem + ".combined-admission.json")
+        )
+        if not (derived_file.is_file() and derivations_file.is_file()):
+            raise FileNotFoundError(
+                "lw-reasoner derived atoms and derivations must both exist"
+            )
+        for created in (combined_path, combined_admission):
+            if created.exists():
+                raise FileExistsError(f"combined output already exists: {created}")
+        lw_reasoner_paths = (
+            *map(Path, paths),
+            derived_file,
+            derivations_file,
+            combined_path,
+            combined_admission,
+        )
+        if len({path.resolve() for path in lw_reasoner_paths}) != len(
+            lw_reasoner_paths
+        ):
+            raise ValueError("lw-reasoner inputs and outputs must all differ")
+
     admission = gate_emitted_facts(
         bundle=bundle,
         documents_path=documents_path,
@@ -98,15 +143,60 @@ def mine_admitted_support(
             f"Inspect {admission.rejected_path}"
         )
 
+    derived_count = 0
+    derivation_count = 0
+    mining_atoms_path = admission.atoms_path
+
+    if derived_file and derivations_file and combined_path and combined_admission:
+        supplied = set(derived_file.read_text(encoding="utf-8").splitlines())
+        derivations = [
+            DerivationRecord.from_canonical_json(line)
+            for line in derivations_file.read_text(encoding="utf-8").splitlines()
+        ]
+        if supplied - {record.result_atom for record in derivations}:
+            raise ValueError("derived atoms must each have a derivation record")
+        admitted_atoms = set(
+            admission.atoms_path.read_text(encoding="utf-8").splitlines()
+        )
+        admitted_ids = {atom_id(atom) for atom in admitted_atoms}
+        eligible = [
+            record
+            for record in derivations
+            if record.result_atom in supplied
+            and admitted_ids.issuperset(record.premises)
+        ]
+        derived_atoms = {record.result_atom for record in eligible} - admitted_atoms
+        derived_count, derivation_count = len(derived_atoms), len(eligible)
+        combined_path.parent.mkdir(parents=True, exist_ok=True)
+        combined_path.write_text(
+            "\n".join(sorted(admitted_atoms | derived_atoms)) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        AdmissionManifest.model_validate_json(
+            (admission.admission_path or manifest).read_text(encoding="utf-8")
+        ).model_copy(update={"graph_sha256": file_digest(combined_path)}).write(
+            combined_admission
+        )
+        mining_atoms_path = combined_path
+
     mining = mine_support(
-        atoms_path=admission.atoms_path,
+        atoms_path=mining_atoms_path,
         petta_root=petta_root,
         miner_root=miner_root,
         min_support=min_support,
         swipl=swipl,
         timeout_seconds=timeout_seconds,
     )
-    return AdmittedSupportRun(admission, mining, write_support_jsonl(mining, output))
+    return AdmittedSupportRun(
+        admission,
+        mining,
+        write_support_jsonl(mining, output),
+        combined_atoms_path=combined_path,
+        combined_admission_path=combined_admission,
+        derived_atom_count=derived_count,
+        derivation_count=derivation_count,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -126,6 +216,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--support-output", type=Path, required=True)
     parser.add_argument("--min-support", type=int, default=2)
     parser.add_argument("--swipl", default="swipl")
+    parser.add_argument(
+        "--semantic-mode",
+        choices=["S1", "lw-reasoner"],
+        default="S1",
+        help="S1=extraction-only (default), lw-reasoner=merge admitted derivations",
+    )
+    parser.add_argument("--derived-atoms", type=Path)
+    parser.add_argument("--derivations", type=Path)
+    parser.add_argument("--combined-output", type=Path)
+    parser.add_argument("--combined-admission", type=Path)
     options = parser.parse_args(argv)
     try:
         result = mine_admitted_support(
@@ -142,6 +242,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             support_path=options.support_output,
             min_support=options.min_support,
             swipl=options.swipl,
+            semantic_mode=options.semantic_mode,
+            derived_atoms_path=options.derived_atoms,
+            derivations_path=options.derivations,
+            combined_output_path=options.combined_output,
+            combined_admission_path=options.combined_admission,
         )
     except AdmissionRejected as error:
         print(f"error: {error}", file=sys.stderr)
@@ -160,6 +265,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print(f"Admission selection: {result.admission.admission_path}")
     print(f"Graph SHA-256: {result.mining.graph_sha256}")
+    if result.combined_atoms_path is not None:
+        print(
+            f"Combined graph: {result.derived_atom_count} derived atoms, "
+            f"{result.derivation_count} derivations -> "
+            f"{result.combined_atoms_path}"
+        )
     return 0
 
 

@@ -17,11 +17,13 @@ import threading
 from collections import defaultdict
 from collections.abc import Sequence
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from hybrid_miner.contracts.derivation_record import DerivationRecord
 from hybrid_miner.contracts.semantic_document import (
     ParserProvenance,
     SemanticAssertion,
@@ -34,6 +36,7 @@ from hybrid_miner.emission.semantic_rules import (
     rule_source,
 )
 from hybrid_miner.emission.symbols import (
+    atom_id,
     component,
     entity_symbol,
     evidence_symbol,
@@ -166,7 +169,7 @@ def _expected_atom(
         assert assertion.provisional_relation_id is not None
         operands = [f"rel:{component(assertion.provisional_relation_id)}"]
     else:
-        version = versions[assertion.predicate]
+        version = versions[bundle.canonical_predicate(assertion.predicate)]
         operands = []
     if row.ontology_version != version:
         raise ValueError(f"wrong ontology version for {row.evidence_id}")
@@ -186,6 +189,8 @@ def _evidence_index(
     documents: dict[tuple[str, str], SemanticDocument],
     bundle: OntologyBundle,
     excluded: set[DocumentKey] | None = None,
+    *,
+    semantic_mode: Literal["S1", "lw-reasoner"] = "S1",
 ) -> dict[str, tuple[EvidenceEntry, ...]]:
     versions = {item.name: item.ontology_version for item in bundle.predicates}
     indexed: dict[str, list[EvidenceEntry]] = defaultdict(list)
@@ -255,9 +260,44 @@ def _evidence_index(
         for index in range(len(doc.rules))
         for part in range(len(document_rule_graph(doc, bundle, index)))
     )
-    if seen != expected or set(indexed) != facts:
+    # lw-reasoner graphs also hold derived atoms; see _derivation_index.
+    if seen != expected or (semantic_mode == "S1" and set(indexed) != facts):
         raise ValueError("facts, provenance, and document assertions do not agree")
     return {atom: tuple(rows) for atom, rows in indexed.items()}
+
+
+@dataclass(frozen=True, slots=True)
+class _Derived:
+    """A derivation trace joined to the extraction evidence of its premises."""
+
+    record: DerivationRecord
+    premises: tuple[EvidenceEntry, ...]
+
+
+def _derivation_index(
+    path: Path | None, facts: set[str], evidence: dict[str, tuple[EvidenceEntry, ...]]
+) -> dict[str, _Derived]:
+    """Resolve every graph atom that has no extraction evidence of its own."""
+    if path is None:
+        raise ValueError("lw-reasoner requires a derivations file")
+    unexplained = facts - evidence.keys()
+    rows_by_premise = {atom_id(atom): rows for atom, rows in evidence.items()}
+    indexed: dict[str, _Derived] = {}
+    for line in _json_lines(path):
+        record = DerivationRecord.from_canonical_json(line)
+        if (
+            record.result_atom not in unexplained
+            or record.result_atom in indexed
+            or not rows_by_premise.keys() >= set(record.premises)
+        ):
+            continue
+        rows = tuple(row for item in record.premises for row in rows_by_premise[item])
+        if {row.evidence_id for row in rows} != set(record.source_evidence_ids):
+            raise ValueError(f"{record.derivation_id} disagrees with its evidence")
+        indexed[record.result_atom] = _Derived(record, rows)
+    if indexed.keys() != unexplained:
+        raise ValueError("graph atoms lack both provenance and a derivation")
+    return indexed
 
 
 def _pattern_clauses(
@@ -435,6 +475,7 @@ def _linked_binding(
     facts: set[str],
     evidence: dict[str, tuple[EvidenceEntry, ...]],
     documents: dict[tuple[str, str], SemanticDocument],
+    derivations: dict[str, _Derived] | None = None,
 ) -> dict[str, object]:
     bindings = dict(zip(variables, values, strict=True))
     grounded = tuple(
@@ -443,14 +484,25 @@ def _linked_binding(
     )
     if any(atom not in facts for atom in grounded):
         raise ValueError("PeTTa binding does not resolve to emitted facts")
-    rows = [row for atom in grounded for row in evidence[atom]]
-    identities = {(row.corpus_id, row.document_id) for row in rows}
+    occurrences: list[tuple[str, EvidenceEntry, DerivationRecord | None]] = []
+    sources: list[set[str]] = []
+    traces: list[dict[str, object]] = []
+    for atom in grounded:
+        derived = None if atom in evidence else (derivations or {}).get(atom)
+        rows = evidence[atom] if derived is None else derived.premises
+        record = None if derived is None else derived.record
+        occurrences.extend((atom, row, record) for row in rows)
+        sources.append({row.evidence_id for row in rows})
+        if record is not None:
+            traces.append(record.model_dump(mode="json"))
+    identities = {(row.corpus_id, row.document_id) for _, row, _ in occurrences}
     if len(identities) != 1:
         raise ValueError("one binding crosses source documents")
-    if len(set(grounded)) != len(grounded):
+    # A derived atom counts as its premises, so it cannot support itself.
+    if len(set().union(*sources)) != sum(map(len, sources)):
         raise _ReusedGroundFact("one binding reuses a ground fact across clauses")
     linked = []
-    for row in rows:
+    for atom, row, record in occurrences:
         document = documents[(row.corpus_id, row.document_id)]
         if isinstance(row, _RuleEvidence):
             name, _ = rule_part(row.rule, row.fact_index)
@@ -482,7 +534,12 @@ def _linked_binding(
         linked.append(
             {
                 "evidence_id": row.evidence_id,
-                "atom": row.atom,
+                "atom": atom,
+                **(
+                    {"premise": row.atom, "derivation_id": record.derivation_id}
+                    if record is not None
+                    else {}
+                ),
                 "predicate": row.assertion.predicate,
                 **(
                     {"provisional_relation_id": row.assertion.provisional_relation_id}
@@ -506,13 +563,16 @@ def _linked_binding(
             }
         )
     corpus_id, document_id = next(iter(identities))
-    return {
+    result: dict[str, object] = {
         "variables": bindings,
         "facts": grounded,
         "corpus_id": corpus_id,
         "document_id": document_id,
         "evidence": linked,
     }
+    if traces:
+        result["derivations"] = traces
+    return result
 
 
 def _binding_order(binding: dict[str, object]) -> tuple[str, str, str]:
@@ -541,6 +601,8 @@ def recover_exact_matches(
     max_bindings: int = _MAX_BINDINGS,
     max_output_bytes: int = _MAX_OUTPUT_BYTES,
     min_support: int = 2,
+    semantic_mode: Literal["S1", "lw-reasoner"] = "S1",
+    derivations_path: Path | None = None,
 ) -> tuple[int, int]:
     """Validate artifacts, query PeTTa, and write accepted/rejected bindings."""
 
@@ -581,7 +643,19 @@ def recover_exact_matches(
         atoms_path=atoms_path,
     )
     documents = _documents(documents_path, bundle, quarantined)
-    evidence = _evidence_index(provenance_path, facts, documents, bundle, quarantined)
+    evidence = _evidence_index(
+        provenance_path,
+        facts,
+        documents,
+        bundle,
+        quarantined,
+        semantic_mode=semantic_mode,
+    )
+    derivations = (
+        _derivation_index(derivations_path, facts, evidence)
+        if semantic_mode == "lw-reasoner"
+        else None
+    )
     graph_sha256 = hashlib.sha256(atoms_path.read_bytes()).hexdigest()
     petta_revision = _revision(petta_root)
     miner_revision = _revision(miner_root)
@@ -648,6 +722,7 @@ def recover_exact_matches(
                             facts=facts,
                             evidence=evidence,
                             documents=documents,
+                            derivations=derivations,
                         )
                     )
                 except _ReusedGroundFact as error:
@@ -694,6 +769,7 @@ def recover_exact_matches(
                 "miner_revision": miner_revision,
                 "bundle_id": bundle.bundle_id,
                 "bundle_version": bundle.bundle_version,
+                "semantic_mode": semantic_mode,
             }
         )
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -749,6 +825,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=2,
         help="minimum distinct-fact bindings after filtering (default: 2)",
     )
+    arguments.add_argument(
+        "--semantic-mode",
+        choices=["S1", "lw-reasoner"],
+        default="S1",
+    )
+    arguments.add_argument("--derivations", type=Path)
     options = arguments.parse_args(argv)
     try:
         accepted, rejected = recover_exact_matches(
@@ -767,6 +849,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout_seconds=options.timeout_seconds,
             max_bindings=options.max_bindings,
             max_output_bytes=options.max_output_bytes,
+            semantic_mode=options.semantic_mode,
+            derivations_path=options.derivations,
         )
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"error: {error}", file=sys.stderr)

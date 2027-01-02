@@ -55,7 +55,10 @@ def _fact(
         relation = f"rel:{symbols.component(assertion.provisional_relation_id)}"
         operands = [relation]
     else:
-        version = versions[assertion.predicate]
+        # Alias predicates use their canonical predicate's ontology version,
+        # but keep their source head.  The lw-reasoner can therefore derive and
+        # explain the canonical atom instead of silently rewriting the extraction.
+        version = versions[bundle.canonical_predicate(assertion.predicate)]
         operands = []
     head = symbols.fact_head(
         assertion.predicate, version, assertion.polarity, assertion.modality
@@ -156,6 +159,10 @@ def emit_petta(
 
     A source line with a bad contract, mismatched ontology, or repeated document
     ID aborts emission. Existing artifacts are never overwritten.
+
+    Alias spellings retain their source predicate while using the canonical
+    predicate version.  The reasoner resolves aliases while preserving the
+    source atom for provenance.
     """
 
     source = Path(input_path)
@@ -163,7 +170,7 @@ def emit_petta(
     metadata = Path(metadata_path)
     provenance = Path(provenance_path)
     if len({path.resolve() for path in (source, atoms, metadata, provenance)}) != 4:
-        raise ValueError("Input, atoms, metadata, and provenance paths must differ")
+        raise ValueError("emission input and output paths must differ")
     if not source.is_file():
         raise FileNotFoundError(f"Validated document JSONL not found: {source}")
     for output in (atoms, metadata, provenance):
@@ -197,14 +204,14 @@ def emit_petta(
                 provenance.open("x", encoding="utf-8", newline="\n")
             )
             created.append(provenance)
-            for predicate in bundle.predicates:
+            for name, predicate in bundle.vocabulary():
                 for polarity, modality in symbols.FACT_VARIANTS:
                     head = symbols.fact_head(
-                        predicate.name, predicate.ontology_version, polarity, modality
+                        name, predicate.ontology_version, polarity, modality
                     )
                     metadata_writer.write(
                         f"(PredicateIdentity {head} "
-                        f"{symbols.component(predicate.name)} "
+                        f"{symbols.component(name)} "
                         f"{symbols.component(predicate.ontology_version)})\n"
                     )
                     for position, allowed in enumerate(predicate.argument_types):

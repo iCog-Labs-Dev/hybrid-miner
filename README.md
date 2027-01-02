@@ -25,6 +25,8 @@ hybrid-miner/
 |   |-- ontology/        # Caller-supplied types and predicate signatures
 |   |-- ingestion/       # JSONL validation, PeTTa admission, and selections
 |   |-- emission/        # Fact/rule encoding, identities, and provenance
+|   |-- reasoning/       # lw-reasoner operators and their derivation traces
+|   |-- compare/         # S1 versus lw-reasoner run comparison
 |   `-- mining/          # Runtime adapter, exact evidence, and candidate records
 |-- tests/
 |   |-- fixtures/        # Example inputs
@@ -147,6 +149,59 @@ Inspect counts, rejection files, facts, bindings, source slices, and candidate
 records. Validation checks structure, source bounds, references, ontology
 versions, and signatures; it does not establish that the extraction is true.
 
+### Optional lw-reasoner
+
+S1 (extraction only) is the default and is unchanged by this stage. The
+lw-reasoner adds derived atoms next to the extracted ones; it never edits or
+removes them.
+
+```sh
+python -m hybrid_miner.reasoning.dispatch --bundle bundle.json --atoms facts.metta --provenance facts.provenance.jsonl --rules rules.json --derived-output derived.metta --derivations-output derivations.jsonl
+```
+
+Then repeat steps 3-5 with fresh outputs. Step 3 takes `--semantic-mode lw-reasoner
+--derived-atoms derived.metta --derivations derivations.jsonl` and also writes
+`<admitted>.combined.metta` and `<admitted>.combined-admission.json`. Pass those
+two as `--atoms` and `--admission` to steps 4 and 5, with `--semantic-mode lw-reasoner
+--derivations derivations.jsonl`.
+
+| Operator | Derives |
+| --- | --- |
+| `AliasNormalize` | The canonical predicate of an alias, keeping polarity and modality |
+| `ContradictionCheck` | `Contradicted-P(x)` when a document both asserts and negates `P(x)` |
+| `TemporalOrder` | Order and interval containment composed from `Before` and `During` facts |
+| `FSMTransition` | The next state of a record, given its state and a declared event |
+| `CardinalityDecrease` | A decrease across an explicit step whose two sides have counts |
+| `ProgramDesugar` | A declared rewrite, if the result type-checks and its arguments are pure |
+
+The last three fire only for rules you declare over your own predicates:
+
+```json
+{
+  "transitions": [{"state": "Pending", "event": "Fulfills", "next_state": "Resolved"}],
+  "measures": [{"measure": "EdgeCount", "step": "DeletesEdge", "result": "Decreased"}],
+  "rewrites": [{"source": "ForLoop", "target": "While", "arguments": [0, 2], "pure_arguments": [1]}]
+}
+```
+
+A measure is `measure(count, subject)`, with the count as the trailing number of
+the entity ID (`edges-10`). Purity needs an explicit `Pure(argument)` fact.
+Negated, modal, and hypothetical facts are not used as premises, except that
+aliases of any fact are normalized and contradictions read negated facts.
+
+Each `derivation-record-v3` row names its premises, rule, result, source
+evidence, and cost (`ops`). `--ops-budget` caps the cost of each operator and
+truncation is reported. Operators run once over extracted facts, so derivations
+do not chain. Records using derived atoms are `derived` or `mixed` and embed
+their traces in `expensive_trace.derivations`. A derived atom cannot share a
+binding with its own premises, so it cannot support itself.
+
+Compare the two runs, including extracted versus derived counts per predicate:
+
+```sh
+python -m hybrid_miner.compare --s1-records s1.pattern-records.jsonl --lw-reasoner-records lw-reasoner.pattern-records.jsonl --admitted-atoms gated-facts.metta --derivations derivations.jsonl
+```
+
 ### Admission policy
 
 Each stage validates the input it independently accepts. Ingestion checks JSONL
@@ -206,7 +261,8 @@ these limits do not cap the Prolog process's total memory.
 | --- | --- | --- |
 | `SemanticDocument` | `semantic-document-v1` | Typed entities, assertions/rules, source spans, confidence, and extraction provenance |
 | `OntologyBundle` | `ontology-bundle-v1` | Caller-supplied types, predicate signatures, and ontology versions |
-| `PatternRecord` | `pattern-record-v1` | Candidate structure, types, evidence, features, and evaluation fields |
+| `PatternRecord` | `pattern-record-v1` (S1), `pattern-record-v2` (lw-reasoner) | Candidate structure, types, evidence, features, and evaluation fields |
+| `DerivationRecord` | `derivation-record-v3` | Premises, rule, result, evidence, and cost of one lw-reasoner derivation |
 | Admission selection | `document-admission-v1` | Per-document decisions and artifact fingerprints |
 
 For existing, nonempty pipeline outputs:
