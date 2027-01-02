@@ -10,8 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from hybrid_miner.ingestion.petta_gate import GateResult, gate_emitted_facts
+from hybrid_miner.mining.pattern_predicates import pattern_predicates
 from hybrid_miner.mining.petta_runner import (
     MiningRun,
+    PredicateSpec,
     mine_support,
     write_support_jsonl,
 )
@@ -29,6 +31,29 @@ class AdmittedSupportRun:
     support_path: Path
 
 
+def predicate_specs_from_bundle(bundle: OntologyBundle) -> tuple[PredicateSpec, ...]:
+    """Compile predicate arity and argument-type specs from an OntologyBundle."""
+
+    heads = pattern_predicates(bundle)
+    signatures = bundle.signatures()
+    specs: list[PredicateSpec] = []
+    for head, predicate in sorted(heads.items()):
+        if predicate.rule:
+            specs.append(PredicateSpec(head=head, is_rule=True))
+        elif predicate.provisional:
+            specs.append(PredicateSpec(head=head, provisional=True))
+        else:
+            sig = signatures[predicate.name]
+            specs.append(
+                PredicateSpec(
+                    head=head,
+                    argument_types=tuple(tuple(sorted(pos)) for pos in sig),
+                    arity=len(sig),
+                )
+            )
+    return tuple(specs)
+
+
 def mine_admitted_support(
     *,
     bundle: OntologyBundle,
@@ -43,6 +68,7 @@ def mine_admitted_support(
     support_path: str | Path,
     admission_path: str | Path | None = None,
     min_support: int = 2,
+    max_depth: int = 0,
     swipl: str = "swipl",
     timeout_seconds: int = 120,
 ) -> AdmittedSupportRun:
@@ -78,6 +104,8 @@ def mine_admitted_support(
         or min_support < 1
     ):
         raise ValueError("min_support must be a positive integer")
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
+        raise ValueError("max_depth must be a non-negative integer")
 
     admission = gate_emitted_facts(
         bundle=bundle,
@@ -103,6 +131,8 @@ def mine_admitted_support(
         petta_root=petta_root,
         miner_root=miner_root,
         min_support=min_support,
+        max_depth=max_depth,
+        predicate_specs=predicate_specs_from_bundle(bundle) if max_depth > 0 else (),
         swipl=swipl,
         timeout_seconds=timeout_seconds,
     )
@@ -125,6 +155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--quarantine-output", type=Path, required=True)
     parser.add_argument("--support-output", type=Path, required=True)
     parser.add_argument("--min-support", type=int, default=2)
+    parser.add_argument("--max-depth", type=int, default=0)
     parser.add_argument("--swipl", default="swipl")
     options = parser.parse_args(argv)
     try:
@@ -141,6 +172,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             quarantine_path=options.quarantine_output,
             support_path=options.support_output,
             min_support=options.min_support,
+            max_depth=options.max_depth,
             swipl=options.swipl,
         )
     except AdmissionRejected as error:

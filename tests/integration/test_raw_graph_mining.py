@@ -47,3 +47,80 @@ def test_real_raw_graph_cli(tmp_path: Path) -> None:
     )
     assert all("@" not in row["pattern"] for row in rows)
     assert all(row["graph_sha256"] and row["petta_revision"] for row in rows)
+
+
+def test_real_raw_graph_cli_supports_depth_one_and_two(tmp_path: Path) -> None:
+    atoms = tmp_path / "purchases.metta"
+    atoms.write_text(
+        "(Buyer buyer1)\n(Purchased buyer1 item1)\n(Product item1)\n(InStock item1)\n"
+        "(Buyer buyer2)\n(Purchased buyer2 item2)\n(Product item2)\n(InStock item2)\n",
+        encoding="utf-8",
+    )
+    output_d1 = tmp_path / "support-d1.jsonl"
+    result_d1 = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "hybrid_miner.mining",
+            "--atoms",
+            str(atoms),
+            "--petta-root",
+            os.environ["PETTA_ROOT"],
+            "--miner-root",
+            os.environ["MINER_ROOT"],
+            "--output",
+            str(output_d1),
+            "--min-support",
+            "2",
+            "--max-depth",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=150,
+        check=False,
+    )
+    assert result_d1.returncode == 0, result_d1.stdout + result_d1.stderr
+    rows_d1 = [
+        json.loads(line) for line in output_d1.read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(
+        row["pattern"] == "(, (Buyer $v0) (Product $v1) (Purchased $v0 $v1))"
+        and row["support"] == 2
+        for row in rows_d1
+    )
+
+    output_d2 = tmp_path / "support-d2.jsonl"
+    result_d2 = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "hybrid_miner.mining",
+            "--atoms",
+            str(atoms),
+            "--petta-root",
+            os.environ["PETTA_ROOT"],
+            "--miner-root",
+            os.environ["MINER_ROOT"],
+            "--output",
+            str(output_d2),
+            "--min-support",
+            "2",
+            "--max-depth",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=150,
+        check=False,
+    )
+    assert result_d2.returncode == 0, result_d2.stdout + result_d2.stderr
+    rows_d2 = [
+        json.loads(line) for line in output_d2.read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(
+        row["pattern"]
+        == "(, (Buyer $v0) (InStock $v1) (Product $v1) (Purchased $v0 $v1))"
+        and row["support"] == 2
+        for row in rows_d2
+    )
